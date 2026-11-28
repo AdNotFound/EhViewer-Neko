@@ -104,6 +104,4 @@ NekoInverter 版的 EhViewer [白E]，原作者已不再维护，不接受功能
 
 # Sponsor
 
-<a href="https://dartnode.com">
-  <img src="https://dartnode.com/branding/DN-Open-Source-sm.png" width="300" />
-</a>
+<img src="https://lowendbox.com/wp-content/uploads/2024/04/dartnode-1024x1024.png" width="200" alt="DartNode" /></a>
