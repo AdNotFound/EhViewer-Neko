@@ -29,6 +29,7 @@ import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
@@ -37,6 +38,7 @@ import android.os.ParcelFileDescriptor
 import android.os.ParcelFileDescriptor.MODE_READ_ONLY
 import android.provider.MediaStore
 import android.text.TextUtils
+import android.util.Log
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -44,6 +46,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.MimeTypeMap
+import android.widget.AdapterView
 import android.widget.CompoundButton
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -55,7 +58,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
-import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
@@ -67,12 +69,12 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.hippo.app.EditTextDialogBuilder
 import com.hippo.ehviewer.AppConfig
 import com.hippo.ehviewer.BuildConfig
+import com.hippo.ehviewer.DoublePageMode
 import com.hippo.ehviewer.R
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhUrl
@@ -80,9 +82,6 @@ import com.hippo.ehviewer.client.data.GalleryInfo
 import com.hippo.ehviewer.gallery.ArchiveGalleryProvider
 import com.hippo.ehviewer.gallery.EhGalleryProvider
 import com.hippo.ehviewer.gallery.GalleryProvider2
-import com.hippo.ehviewer.util.getValue
-import com.hippo.ehviewer.util.lazyMut
-import com.hippo.ehviewer.util.setValue
 import com.hippo.ehviewer.widget.GalleryGuideView
 import com.hippo.ehviewer.widget.GalleryHeader
 import com.hippo.ehviewer.widget.ReversibleSeekBar
@@ -103,6 +102,7 @@ import com.hippo.widget.ColorView
 import com.hippo.yorozuya.AnimationUtils
 import com.hippo.yorozuya.ConcurrentPool
 import com.hippo.yorozuya.FileUtils
+import com.hippo.yorozuya.LayoutUtils
 import com.hippo.yorozuya.MathUtils
 import com.hippo.yorozuya.ResourcesUtils
 import com.hippo.yorozuya.SimpleAnimatorListener
@@ -123,20 +123,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import rikka.core.res.isNight
 import rikka.core.res.resolveColor
 
-class GalleryModel : ViewModel() {
-    var galleryProvider: GalleryProvider2? = null
-    override fun onCleared() {
-        super.onCleared()
-        galleryProvider?.stop()
-        galleryProvider = null
-    }
-}
-
 class GalleryActivity :
     EhActivity(),
     OnSeekBarChangeListener,
     GalleryView.Listener {
-    private val vm: GalleryModel by viewModels()
     private val requestStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { result ->
@@ -161,7 +151,7 @@ class GalleryActivity :
                         }
                     }
                 } catch (e: IOException) {
-                    e.printStackTrace()
+                    Log.e(TAG, "Error", e)
                 } finally {
                     runOnUiThread {
                         Toast.makeText(
@@ -201,7 +191,7 @@ class GalleryActivity :
     private var mCacheFileName: String? = null
     private var mGLRootView: GLRootView? = null
     private var mGalleryView: GalleryView? = null
-    private var mGalleryProvider by lazyMut { vm::galleryProvider }
+    private var mGalleryProvider: GalleryProvider2? = null
     private var mGalleryAdapter: GalleryAdapter? = null
     private var insetsController: WindowInsetsControllerCompat? = null
     private var mMaskView: ColorView? = null
@@ -218,6 +208,8 @@ class GalleryActivity :
     private var mLayoutMode = 0
     private var mSize = 0
     private var mCurrentIndex = 0
+    private var mCurrentEndIndex = 0
+    private var mTrackingSeekBar = false
     private var mSavingPage = -1
     private lateinit var builder: EditTextDialogBuilder
     private lateinit var dialog: AlertDialog
@@ -239,6 +231,7 @@ class GalleryActivity :
         }
 
     private fun buildProvider(replace: Boolean = false) {
+        setOrientation()
         if (mGalleryProvider != null) {
             if (replace) mGalleryProvider!!.stop() else return
         }
@@ -307,6 +300,7 @@ class GalleryActivity :
 
     private fun onInit() {
         handleIntent(intent)
+        buildProvider()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -333,6 +327,7 @@ class GalleryActivity :
         mGalleryInfo = savedInstanceState.getParcelableCompat(KEY_GALLERY_INFO)
         mPage = savedInstanceState.getInt(KEY_PAGE, -1)
         mCurrentIndex = savedInstanceState.getInt(KEY_CURRENT_INDEX)
+        buildProvider()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -367,7 +362,6 @@ class GalleryActivity :
         } else {
             onRestore(savedInstanceState)
         }
-        buildProvider()
         builder = EditTextDialogBuilder(this, null, getString(R.string.archive_passwd))
         builder.setTitle(getString(R.string.archive_need_passwd))
         builder.setPositiveButton(getString(android.R.string.ok), null)
@@ -454,7 +448,7 @@ class GalleryActivity :
             } else {
                 galleryHeader.setDisplayCutout(insets.displayCutout)
             }
-            WindowInsetsCompat.CONSUMED
+            insets
         }
 
         // Screen lightness
@@ -465,15 +459,6 @@ class GalleryActivity :
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-
-        // Orientation
-        requestedOrientation = when (Settings.screenRotation) {
-            0 -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            1 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            3 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR
-            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
 
         // Guide
@@ -493,17 +478,20 @@ class GalleryActivity :
         mGLRootView?.visibility = View.VISIBLE
         // Get start page
         if (mCurrentIndex == 0) mCurrentIndex = if (mPage >= 0) mPage else mGalleryProvider!!.startPage
+        mCurrentEndIndex = mCurrentIndex
         mGalleryAdapter = GalleryAdapter(mGLRootView!!, mGalleryProvider!!)
         val resources = resources
         mGalleryView = GalleryView.Builder(this, mGalleryAdapter!!)
             .setListener(this)
             .setLayoutMode(Settings.readingDirection)
+            .setDoublePageEnabled(DoublePageMode.isEnabled(Settings.doublePageMode, resources.configuration.orientation))
+            .setDoublePageOffset(Settings.doublePageOffset)
             .setScaleMode(Settings.pageScaling)
             .setStartPosition(Settings.startPosition)
             .setStartPage(mCurrentIndex)
             .setBackgroundColor(theme.resolveColor(android.R.attr.colorBackground))
-            .setPagerInterval(if (Settings.showPageInterval) resources.getDimensionPixelOffset(R.dimen.gallery_pager_interval) else 0)
-            .setScrollInterval(if (Settings.showPageInterval) resources.getDimensionPixelOffset(R.dimen.gallery_scroll_interval) else 0)
+            .setPagerInterval(LayoutUtils.dp2pix(this, Settings.pageInterval.toFloat()))
+            .setScrollInterval(LayoutUtils.dp2pix(this, Settings.pageInterval.toFloat()))
             .setPageMinHeight(resources.getDimensionPixelOffset(R.dimen.gallery_page_min_height))
             .setPageInfoInterval(resources.getDimensionPixelOffset(R.dimen.gallery_page_info_interval))
             .setProgressColor(ResourcesUtils.getAttrColor(this, androidx.appcompat.R.attr.colorPrimary))
@@ -525,6 +513,18 @@ class GalleryActivity :
         updateSlider()
     }
 
+    private fun setOrientation() {
+        val targetOrientation = when (Settings.screenRotation) {
+            1 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            3 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        if (requestedOrientation != targetOrientation) {
+            requestedOrientation = targetOrientation
+        }
+    }
+
     private fun pageTurn(isPrevious: Boolean) {
         val isRTL = mLayoutMode == GalleryView.LAYOUT_RIGHT_TO_LEFT
         if (isPrevious xor isRTL) {
@@ -535,7 +535,7 @@ class GalleryActivity :
     }
 
     private fun autoTransfer() {
-        if (mAutoTransferJob == null && mCurrentIndex + 1 != mSize) {
+        if (mAutoTransferJob == null && mCurrentEndIndex + 1 < mSize) {
             startAutoTransfer()
         } else {
             stopAutoTransfer()
@@ -569,7 +569,11 @@ class GalleryActivity :
             mGalleryAdapter!!.clearUploader()
             mGalleryAdapter = null
         }
-        mGalleryProvider?.setListener(null)
+        if (mGalleryProvider != null) {
+            mGalleryProvider!!.setListener(null)
+            mGalleryProvider!!.stop()
+            mGalleryProvider = null
+        }
         mMaskView = null
         mClock = null
         mProgress = null
@@ -592,6 +596,11 @@ class GalleryActivity :
     override fun onResume() {
         super.onResume()
         mGLRootView?.onResume()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        mGalleryView?.setDoublePageEnabled(DoublePageMode.isEnabled(Settings.doublePageMode, newConfig.orientation))
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -651,9 +660,18 @@ class GalleryActivity :
 
     @SuppressLint("SetTextI18n")
     private fun updateProgress() {
-        if (mCurrentIndex + 1 == mSize) autoTransfer()
-        mProgress?.text =
-            if (mSize <= 0 || mCurrentIndex < 0) null else (mCurrentIndex + 1).toString() + "/" + mSize
+        if (mSize > 0 && mCurrentEndIndex + 1 >= mSize && mAutoTransferJob != null) {
+            stopAutoTransfer()
+        }
+        mProgress?.text = if (mSize <= 0 || mCurrentIndex < 0) {
+            null
+        } else if (mCurrentEndIndex > mCurrentIndex && mCurrentEndIndex < mSize) {
+            val first = if (mLayoutMode == GalleryView.LAYOUT_RIGHT_TO_LEFT) mCurrentEndIndex else mCurrentIndex
+            val last = if (mLayoutMode == GalleryView.LAYOUT_RIGHT_TO_LEFT) mCurrentIndex else mCurrentEndIndex
+            "${first + 1}-${last + 1}/$mSize"
+        } else {
+            "${mCurrentIndex + 1}/$mSize"
+        }
     }
 
     @SuppressLint("SetTextI18n")
@@ -672,10 +690,12 @@ class GalleryActivity :
             end = mRightText!!
             mSeekBar!!.setReverse(false)
         }
-        start.text = (mCurrentIndex + 1).toString()
-        end.text = mSize.toString()
         mSeekBar!!.max = mSize - 1
-        mSeekBar!!.progress = mCurrentIndex
+        if (!mTrackingSeekBar) {
+            start.text = (mCurrentIndex + 1).toString()
+            mSeekBar!!.progress = mCurrentIndex
+        }
+        end.text = mSize.toString()
     }
 
     @SuppressLint("SetTextI18n")
@@ -694,17 +714,19 @@ class GalleryActivity :
     }
 
     override fun onStartTrackingTouch(seekBar: SeekBar) {
+        mTrackingSeekBar = true
         SimpleHandler.getInstance().removeCallbacks(mHideSliderRunnable)
     }
 
     override fun onStopTrackingTouch(seekBar: SeekBar) {
+        mTrackingSeekBar = false
         SimpleHandler.getInstance().postDelayed(mHideSliderRunnable, HIDE_SLIDER_DELAY)
     }
 
-    override fun onUpdateCurrentIndex(index: Int) {
+    override fun onUpdateCurrentIndex(index: Int, endIndex: Int) {
         mGalleryProvider?.putStartPage(index)
         val task = mNotifyTaskPool.pop() ?: NotifyTask()
-        task.setData(NOTIFY_KEY_CURRENT_INDEX, index)
+        task.setData(NOTIFY_KEY_CURRENT_INDEX, index, endIndex)
         SimpleHandler.getInstance().post(task)
     }
 
@@ -935,7 +957,7 @@ class GalleryActivity :
             try {
                 resolver.delete(imageUri, null, null)
             } catch (e: Exception) {
-                e.printStackTrace()
+                Log.e(TAG, "Error", e)
             }
             Toast.makeText(this, R.string.error_cant_save_image, Toast.LENGTH_SHORT).show()
             return
@@ -1077,6 +1099,8 @@ class GalleryActivity :
         val view: View = LayoutInflater.from(context).inflate(R.layout.dialog_gallery_menu, null)
         private val mScreenRotation: Spinner = view.findViewById(R.id.screen_rotation)
         private val mReadingDirection: Spinner = view.findViewById(R.id.reading_direction)
+        private val mDoublePage: Spinner = view.findViewById(R.id.double_page)
+        private val mDoublePageOffset: Switch = view.findViewById(R.id.double_page_offset)
         private val mScaleMode: Spinner = view.findViewById(R.id.page_scaling)
         private val mStartPosition: Spinner = view.findViewById(R.id.start_position)
         private val mReadTheme: Spinner = view.findViewById(R.id.read_theme)
@@ -1084,7 +1108,7 @@ class GalleryActivity :
         private val mShowClock: Switch = view.findViewById(R.id.show_clock)
         private val mShowProgress: Switch = view.findViewById(R.id.show_progress)
         private val mShowBattery: Switch = view.findViewById(R.id.show_battery)
-        private val mShowPageInterval: Switch = view.findViewById(R.id.show_page_interval)
+        private val mPageInterval: SeekBar = view.findViewById(R.id.page_interval)
         private val mTurnPageInterval: SeekBar = view.findViewById(R.id.turn_page_interval)
         private val mVolumePage: Switch = view.findViewById(R.id.volume_page)
         private val mVolumePageInterval: SeekBar = view.findViewById(R.id.volume_page_interval)
@@ -1096,14 +1120,29 @@ class GalleryActivity :
         init {
             mScreenRotation.setSelection(Settings.screenRotation)
             mReadingDirection.setSelection(Settings.readingDirection)
+            mDoublePage.setSelection(Settings.doublePageMode)
+            mDoublePageOffset.isChecked = Settings.doublePageOffset
             mScaleMode.setSelection(Settings.pageScaling)
             mStartPosition.setSelection(Settings.startPosition)
+            val selectionListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    updateReadingOptionsVisibility()
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {
+                    updateReadingOptionsVisibility()
+                }
+            }
+            mReadingDirection.onItemSelectedListener = selectionListener
+            mScaleMode.onItemSelectedListener = selectionListener
+            mDoublePage.onItemSelectedListener = selectionListener
+            updateReadingOptionsVisibility()
             mReadTheme.setSelection(Settings.readTheme)
             mKeepScreenOn.isChecked = Settings.keepScreenOn
             mShowClock.isChecked = Settings.showClock
             mShowProgress.isChecked = Settings.showProgress
             mShowBattery.isChecked = Settings.showBattery
-            mShowPageInterval.isChecked = Settings.showPageInterval
+            mPageInterval.progress = Settings.pageInterval
             mTurnPageInterval.progress = Settings.turnPageInterval - 1
             mVolumePage.isChecked = Settings.volumePage
             mVolumePage.setOnCheckedChangeListener { _: CompoundButton?, isChecked: Boolean ->
@@ -1123,12 +1162,23 @@ class GalleryActivity :
             mScreenLightness.visibility = if (Settings.customScreenLightness) View.VISIBLE else View.GONE
         }
 
+        private fun updateReadingOptionsVisibility() {
+            val horizontal = mReadingDirection.selectedItemPosition != GalleryView.LAYOUT_TOP_TO_BOTTOM
+            (mDoublePage.parent as? View)?.isVisible = horizontal
+            mDoublePageOffset.isVisible = horizontal && mDoublePage.selectedItemPosition != DoublePageMode.NEVER
+            (mScaleMode.parent as? View)?.isVisible = horizontal
+            (mStartPosition.parent as? View)?.isVisible =
+                horizontal && mScaleMode.selectedItemPosition != GalleryView.SCALE_FIT
+        }
+
         override fun onClick(dialog: DialogInterface, which: Int) {
             if (mGalleryView == null) {
                 return
             }
             val screenRotation = mScreenRotation.selectedItemPosition
             val layoutMode = GalleryView.sanitizeLayoutMode(mReadingDirection.selectedItemPosition)
+            val doublePageMode = DoublePageMode.sanitize(mDoublePage.selectedItemPosition)
+            val doublePageOffset = mDoublePageOffset.isChecked
             val scaleMode = GalleryView.sanitizeScaleMode(mScaleMode.selectedItemPosition)
             val startPosition =
                 GalleryView.sanitizeStartPosition(mStartPosition.selectedItemPosition)
@@ -1137,7 +1187,7 @@ class GalleryActivity :
             val showClock = mShowClock.isChecked
             val showProgress = mShowProgress.isChecked
             val showBattery = mShowBattery.isChecked
-            val showPageInterval = mShowPageInterval.isChecked
+            val pageInterval = mPageInterval.progress
             val turnPageInterval = mTurnPageInterval.progress + 1
             val volumePage = mVolumePage.isChecked
             val volumePageInterval = mVolumePageInterval.progress
@@ -1149,6 +1199,8 @@ class GalleryActivity :
             val oldReadTheme = Settings.readTheme
             Settings.putScreenRotation(screenRotation)
             Settings.putReadingDirection(layoutMode)
+            Settings.putDoublePageMode(doublePageMode)
+            Settings.putDoublePageOffset(doublePageOffset)
             Settings.putPageScaling(scaleMode)
             Settings.putStartPosition(startPosition)
             Settings.putReadTheme(readTheme)
@@ -1156,7 +1208,7 @@ class GalleryActivity :
             Settings.putShowClock(showClock)
             Settings.putShowProgress(showProgress)
             Settings.putShowBattery(showBattery)
-            Settings.putShowPageInterval(showPageInterval)
+            Settings.putPageInterval(pageInterval)
             Settings.putTurnPageInterval(turnPageInterval)
             Settings.putVolumePage(volumePage)
             Settings.putVolumePageInterval(volumePageInterval)
@@ -1172,6 +1224,8 @@ class GalleryActivity :
                 else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
             mGalleryView!!.layoutMode = layoutMode
+            mGalleryView!!.setDoublePageOffset(doublePageOffset)
+            mGalleryView!!.setDoublePageEnabled(DoublePageMode.isEnabled(doublePageMode, resources.configuration.orientation))
             mGalleryView!!.setScaleMode(scaleMode)
             mGalleryView!!.setStartPosition(startPosition)
             if (keepScreenOn) {
@@ -1182,29 +1236,15 @@ class GalleryActivity :
             mClock?.visibility = if (showClock) View.VISIBLE else View.GONE
             mProgress?.visibility = if (showProgress) View.VISIBLE else View.GONE
             mBattery?.visibility = if (showBattery) View.VISIBLE else View.GONE
-            mGalleryView!!.setPagerInterval(
-                if (showPageInterval) {
-                    resources.getDimensionPixelOffset(
-                        R.dimen.gallery_pager_interval,
-                    )
-                } else {
-                    0
-                },
-            )
-            mGalleryView!!.setScrollInterval(
-                if (showPageInterval) {
-                    resources.getDimensionPixelOffset(
-                        R.dimen.gallery_scroll_interval,
-                    )
-                } else {
-                    0
-                },
-            )
+            val pageIntervalPixels = LayoutUtils.dp2pix(this@GalleryActivity, pageInterval.toFloat())
+            mGalleryView!!.setPagerInterval(pageIntervalPixels)
+            mGalleryView!!.setScrollInterval(pageIntervalPixels)
             mTurnPageIntervalVal = turnPageInterval
             setScreenLightness(customScreenLightness, screenLightness)
             // Update slider
             mLayoutMode = layoutMode
             updateSlider()
+            updateProgress()
             if (oldReadingFullscreen != readingFullscreen || oldReadTheme != readTheme) {
                 recreate()
             }
@@ -1214,10 +1254,12 @@ class GalleryActivity :
     private inner class NotifyTask : Runnable {
         private var mKey = 0
         private var mValue = 0
+        private var mEndIndex = 0
 
-        fun setData(key: Int, value: Int) {
+        fun setData(key: Int, value: Int, endIndex: Int = value) {
             mKey = key
             mValue = value
+            mEndIndex = endIndex
         }
 
         private fun onTapMenuArea() {
@@ -1256,6 +1298,7 @@ class GalleryActivity :
                 NOTIFY_KEY_LAYOUT_MODE -> {
                     mLayoutMode = mValue
                     updateSlider()
+                    updateProgress()
                 }
                 NOTIFY_KEY_SIZE -> {
                     mSize = mValue
@@ -1264,6 +1307,7 @@ class GalleryActivity :
                 }
                 NOTIFY_KEY_CURRENT_INDEX -> {
                     mCurrentIndex = mValue
+                    mCurrentEndIndex = mEndIndex
                     updateSlider()
                     updateProgress()
                 }
@@ -1289,6 +1333,7 @@ class GalleryActivity :
     }
 
     companion object {
+        private val TAG = GalleryActivity::class.java.simpleName
         const val ACTION_EH = "eh"
         const val KEY_ACTION = "action"
         const val KEY_FILENAME = "filename"

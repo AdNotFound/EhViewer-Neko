@@ -46,6 +46,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -84,6 +85,9 @@ class ArchiveGalleryProvider(context: Context, private val uri: Uri, passwdFlow:
 
     override fun stop() {
         cancel()
+        // Native openArchive can't be cancelled; unmapping under it causes SIGSEGV
+        // A cancelling job reports isActive == false, so wait on isCompleted instead
+        if (!hostJob.isCompleted) runBlocking { hostJob.join() }
         closeArchive()
         pfd.close()
         Log.d(DEBUG_TAG, "Close archive $uri successfully!")
@@ -161,7 +165,7 @@ class ArchiveGalleryProvider(context: Context, private val uri: Uri, passwdFlow:
             extractToFd(index, it.fd)
         }
     }.getOrElse {
-        it.printStackTrace()
+        Log.e("ArchiveGalleryProvider", "Error", it)
         false
     }
 
